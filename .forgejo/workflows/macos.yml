@@ -1,0 +1,42 @@
+name: macOS checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: https://github.com/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build and test native app
+        run: zsh build.sh
+      - name: Build and verify universal release
+        run: zsh release.sh
+      - name: Verify release checksum
+        run: cd releases && shasum -a 256 -c SHA256SUMS.txt
+      - name: Verify licensing documents in app and release ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
+          archive="releases/Config-Cleaner-$version-macOS-universal.zip"
+          resources='Config Cleaner.app/Contents/Resources'
+          cmp LICENSE "$resources/LICENSE.txt"
+          cmp THIRD-PARTY-NOTICES.md "$resources/THIRD-PARTY-NOTICES.txt"
+          unzip -p "$archive" "$resources/LICENSE.txt" | cmp - LICENSE
+          unzip -p "$archive" "$resources/THIRD-PARTY-NOTICES.txt" | cmp - THIRD-PARTY-NOTICES.md
+      - name: Upload tested universal archive and checksum
+        uses: https://code.forgejo.org/forgejo/upload-artifact@5d5d22a31266ced268874388b861e4b58bb5c2f3 # Forgejo upload-artifact v4.3.1
+        with:
+          name: config-cleaner-universal
+          path: |
+            releases/*.zip
+            releases/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
