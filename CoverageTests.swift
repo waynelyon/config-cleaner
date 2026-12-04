@@ -17,6 +17,10 @@ func runCoverageTests() {
     assert(Model.secretLineNumbers("username [REDACTED] api_key DEMO_TOKEN\r\npassword [REDACTED]\r\nclient_secret=DEMO") == [1,3])
     assert(Model.secretLineNumbers("password 7 [REDACTED] secret 9 DEMO") == [1])
     assert(Model.secretLineNumbers("password [REDACTED]DEMO") == [1])
+    let unsafeSNMPPrivacy = ["aes-128", "aes-192", "aes-256"].map {
+        "snmp-server user test GROUP v3 auth sha [REDACTED] priv \($0) DEMO_PRIV"
+    }.joined(separator:"\n") + "\nsnmp-server user test GROUP v3 auth sha [REDACTED] priv aes-128 [REDACTED]"
+    assert(Model.secretLineNumbers(unsafeSNMPPrivacy) == [1,2,3])
     assert(Model.extraIdentityRedaction("User-Name = alice",macs:false,circuits:false) == "User-Name = [REDACTED]")
     let identities = Model.extraIdentityResult("snmp-server user alice GROUP v3 auth sha [REDACTED]\nppp pap sent-username bob password [REDACTED]\nsnmp-server host 192.0.2.1 version 3 priv carol\nUser name: dave",usernames:true,macs:false,circuits:false)
     assert(identities.1 == 4 && !identities.0.contains("alice") && !identities.0.contains("bob") && !identities.0.contains("carol") && !identities.0.contains("dave"))
@@ -111,6 +115,21 @@ func runCoverageTests() {
     expectSecret("snmp-server community password RO", "snmp-server community [REDACTED] RO")
     expectSecret("snmp-server host 192.0.2.1 password udp-port 162", "snmp-server host 192.0.2.1 [REDACTED] udp-port 162")
     expectSecret("snmp-server host 192.0.2.1 version 3 priv password", "snmp-server host 192.0.2.1 version 3 priv password")
+    let snmpV3Source = ["aes-128", "aes-192", "aes-256"].map {
+        "snmp-server user test GROUP v3 auth sha AUTH_\($0) priv \($0) PRIV_\($0)"
+    }.joined(separator:"\n")
+    let snmpV3Expected = ["aes-128", "aes-192", "aes-256"].map {
+        "snmp-server user test GROUP v3 auth sha [REDACTED] priv \($0) [REDACTED]"
+    }.joined(separator:"\n")
+    expectSecret(snmpV3Source, snmpV3Expected)
+    let snmpV3Model = Model()
+    snmpV3Model.files = [ConfigFile(url:URL(fileURLWithPath:"/tmp/snmpv3.cfg"),original:snmpV3Source,outputName:"")]
+    snmpV3Model.refresh()
+    let snmpV3Export = snmpV3Model.exportText(snmpV3Model.files[0])
+    assert(!snmpV3Export.contains("AUTH_") && !snmpV3Export.contains("PRIV_"))
+    assert(["aes-128", "aes-192", "aes-256"].allSatisfy { snmpV3Export.contains("priv \($0) [REDACTED]") })
+    assert(snmpV3Model.files[0].flaggedLines.isEmpty)
+    expectSecret("snmp-server user test GROUP v3 auth sha AUTH_VALUE priv aes-1280 PRIV_VALUE", "snmp-server user test GROUP v3 auth sha [REDACTED] priv aes-1280 PRIV_VALUE")
     expectSecret("! comment\rpassword 0 DEMO_SECRET\r", "! comment\rpassword 0 [REDACTED]\r")
     expectSecret("! comment\rpassword 0 DEMO_SECRET\nend", "! comment\npassword 0 [REDACTED]\nend")
     expectSecret("-----BEGIN PRIVATE KEY-----\nDEMO_PRIVATE\nMORE", "-----BEGIN PRIVATE KEY-----\n[REDACTED]")

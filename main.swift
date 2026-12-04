@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 let appVersion = "27.0.3"
 let appBuild = "10"
 let appVersionLabel = "v\(appVersion) (build \(appBuild))"
+let snmpPrivacyAlgorithmPattern = #"(?:des|3des|aes(?:-(?:128|192|256)|\h+(?:128|192|256))?)"#
+let snmpPrivacyFieldPattern = #"\bpriv\h+"# + snmpPrivacyAlgorithmPattern + #"\h+(?:(?:0|6|7)\h+)?"#
 
 func replace(_ text: String, _ pattern: String, _ transform: (String) -> String) -> String {
     guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
@@ -105,7 +107,7 @@ final class Cleaner {
             #"(?i)^\h*key\h+(?:(?:0|6|7)\h+)?"# + value + #"(?=\h|$)"#,
             #"(?i)\bsnmp-server\h+host\h+\S+\h+(?:(?:traps|informs)\h+)?version\h+(?:1|2c)\h+"# + value,
             #"(?i)\bauth\h+(?:md5|sha|sha-1|sha-224|sha-256|sha-384|sha-512|sha256|sha512)\h+(?:(?:0|6|7)\h+)?"# + value,
-            #"(?i)\bpriv\h+(?:des|3des|aes(?:\h+(?:128|192|256))?)\h+(?:(?:0|6|7)\h+)?"# + value,
+            #"(?i)"# + snmpPrivacyFieldPattern + value,
             #"(?i)\b(?:https?|ftp)://[^\s/:@]+:(?<value>[^\s/@]+)@"#
         ]
         for pattern in patterns {
@@ -515,7 +517,9 @@ final class Model: ObservableObject {
     // Check each keyword's following value independently; never suppress an entire line
     // merely because an unrelated field was redacted. Only line numbers leave this helper.
     static func secretLineNumbers(_ text: String) -> [Int] {
-        let regex = try! NSRegularExpression(pattern:#"(?i)\b(?:api[-_ ]?key|access[-_ ]?token|client[-_ ]?secret|password|secret|community|private[-_ ]?key|key-string|pre-shared-key|idtoken)\b(?:\h*[:=]\h*|\h+)(?:(?:0|3|5|6|7|8|9|ascii|hex|clear|encrypted|md5|sha256|scrypt)\h+)*(\[REDACTED\](?=\h|$)|[^\h\r\n]+)"#)
+        let genericField = #"\b(?:api[-_ ]?key|access[-_ ]?token|client[-_ ]?secret|password|secret|community|private[-_ ]?key|key-string|pre-shared-key|idtoken)\b(?:\h*[:=]\h*|\h+)(?:(?:0|3|5|6|7|8|9|ascii|hex|clear|encrypted|md5|sha256|scrypt)\h+)*"#
+        let snmpPrivacyField = #"^\h*snmp-server\h+user\b[^\r\n]*?"# + snmpPrivacyFieldPattern
+        let regex = try! NSRegularExpression(pattern:#"(?i)(?:"# + genericField + "|" + snmpPrivacyField + #")(\[REDACTED\](?=\h|$)|[^\h\r\n]+)"#)
         let normalized = text.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
         return normalized.components(separatedBy:"\n").enumerated().compactMap { index,line in
             let suspicious = regex.matches(in:line,range:NSRange(line.startIndex...,in:line)).contains { match in
