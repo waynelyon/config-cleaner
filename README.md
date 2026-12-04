@@ -45,7 +45,7 @@ Open `Config Cleaner.app`. Drop text configuration files into the window or choo
 
 Hostnames declared with `hostname` or `switchname` receive consistent aliases across the batch. Known value positions in `logging host`, `ntp server/peer`, `snmp-server host`, and `neighbor` references are also replaced. Other references require manual review; command keywords are never globally substituted. IP cleaning defaults to a logical address scheme; labels remain available from the Mode picker. Turn IP cleaning off to retain original addressing. Logical mode preserves recognized subnet and wildcard masks and prefixes, while adding `*` before changed addresses. Credential values are replaced with `[REDACTED]`, preserving command prefixes, encryption type markers, and supported trailing options. Common password, secret, SNMP, TACACS/RADIUS key, pre-shared key, certificate, and PEM private key formats are covered.
 
-Review before sharing: this is a rules-based sanitizer, not a guarantee of complete anonymization. Unusual Cisco syntax, usernames, domain names, descriptions, serial numbers, MAC addresses, or embedded scripts can retain sensitive content. Text files up to 20 MB each are supported, with at most 500 queued files and 100 MB of decoded input per batch. The app is locally compiled, not notarized for distribution.
+Review before sharing: this is a rules-based sanitizer, not a guarantee of complete anonymization. Unusual Cisco syntax, usernames, domain names, descriptions, serial numbers, MAC addresses, or embedded scripts can retain sensitive content. Text files up to 20 MB each are supported, with at most 500 queued files and 100 MB of decoded input per batch. Each import also limits the bytes read, line length (64 KiB), and line breaks (fewer than 400,000). The app is locally compiled, not notarized for distribution.
 
 ### Important usage limitations
 
@@ -59,7 +59,7 @@ Source: `main.swift` and `AddressScheme.swift`. Build with `zsh build.sh`. Run t
 
 The SwiftUI/AppKit interface includes a file sidebar with individual removal, a highlighted drop target, grouped cleaning options, and a per-file original/cleaned comparison. Replaced lines use −/+ markers and semantic highlights. The footer shows batch replacement counts; each file shows its planned output name. Counts describe substitution operations, not unique identities or a completeness guarantee. Multiline credential blocks count as a single redaction; their headers and terminators remain while the payload is redacted.
 
-Use Command-O to select files and Command-S to save. Preview text is selectable and supports copying. Preview is limited to the first 2,000 lines / 200,000 characters per side; exports contain the full cleaned text. Filename conflicts are resolved without overwriting. Duplicate names within a batch receive numbered names.
+Use Command-O to select files and Command-S to save. Preview text is selectable and supports copying. Preview is limited to the first 2,000 lines / 200,000 UTF-8 bytes per side; exports contain the full cleaned text. Filename conflicts are resolved without overwriting. Duplicate names within a batch receive numbered names.
 
 UI design process: [Unslop](https://github.com/heydamir/unslop) by Damir Sokolovsky, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See [DESIGN.md](DESIGN.md) for the native adaptations and [Third-Party Notices](THIRD-PARTY-NOTICES.md) for attribution.
 
@@ -70,7 +70,7 @@ Examples: `username admin secret 9 HASH` becomes `username admin secret 9 [REDAC
 
 ## Logical IP mapping and review markers
 
-Example: `ip address *10.50.20.1 255.255.255.0`. The leading `*` marks an anonymized address and makes that address token invalid. Remove only the marker immediately before an address to recover valid IP syntax for a reviewed lab configuration. Avoid a blanket replacement of every asterisk, since other configuration syntax may contain legitimate asterisks. Passwords remain `[REDACTED]` and must be supplied separately.
+Example: `ip address *10.50.20.1 255.255.255.0`. The leading `*` marks an address changed during this cleaning run and makes the token invalid. The app checks marked input again when you import it. Remove only the marker immediately before an address to recover valid IP syntax for a reviewed lab configuration. Avoid a blanket replacement of every asterisk, since other configuration syntax may contain legitimate asterisks. Passwords remain `[REDACTED]` and must be supplied separately.
 
 Every export includes a legend and review-only header. Markers are an accidental-use deterrent, not a deployment interlock: unmarked configuration lines can still execute if pasted. No text export can prevent intentional edits or guarantee safety on a device.
 
@@ -120,6 +120,10 @@ Use the AI-safe preset to enable the existing redaction options, label-mode IP h
 
 Independent RFC1918 IPv4, other IPv4 (including public and non-RFC1918 special-use unicast), and IPv6 controls; protocol-special addresses and recognized masks remain unchanged. Selective replacement uses labels, even if logical mode is selected, to avoid collisions with retained addresses. All privacy choices persist. Known SNMPv3, PPP and explicit diagnostic username fields are now covered. Extra substitutions count as metadata changes. Residual-secret detection examines individual fields and lists cleaned line numbers per file before export; counts are heuristic and not a safety guarantee. Review complete files before sharing. The screenshots show an earlier UI. The latest downloadable release may lag source; verify the release version before using it.
 
+## Version 27.0.4 (build 11)
+
+Improves Cisco credential redaction, checks imported address annotations, and limits work during import, mapping, and preview. Export creates new files in the selected directory without replacing existing files. Review the full export before sharing.
+
 ## Version 27.0.3 (build 10)
 
 Renamed the application to Config Cleaner. Added the Limited Use License, third-party notices, application menu access to the licensing documents, and CI verification of the documents in the signed app and release ZIP. The bundle identifier and sanitizer behavior remain unchanged.
@@ -132,7 +136,7 @@ The default CI and local release builds are ad-hoc signed. A maintainer with an 
 SIGNING_IDENTITY="Developer ID Application: YOUR NAME (TEAMID)" NOTARY_PROFILE="cisco-cleaner-notary" zsh release.sh
 ```
 
-The script uses hardened runtime, submits a temporary archive, staples and validates the ticket, checks Gatekeeper, and creates a fresh final archive and SHA-256 checksum. Do not commit credentials or export private keys to this repository. CI retains the tested ad-hoc universal archive and checksum as an Actions artifact for 14 days. Artifact upload alone is not a published GitHub release. The explicitly authorized 27.0.3 release is gated on successful build, regression, signing, checksum and license checks.
+The script uses hardened runtime, submits a temporary archive, staples and validates the ticket, checks Gatekeeper, and creates a fresh final archive and SHA-256 checksum. Do not commit credentials or export private keys to this repository. CI retains the tested ad-hoc universal archive and checksum as an Actions artifact for 14 days. Artifact upload alone is not a published GitHub release. Publication is separate from an ordinary build and requires a verified native and universal build, signature, checksum, and license checks.
 
 ## Licensing
 

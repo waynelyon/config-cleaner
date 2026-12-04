@@ -13,6 +13,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build and test native app
         run: zsh build.sh
+      - name: Require authorized release version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Release Config Cleaner 27.0.4'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
+          if [[ "$version" != 27.0.4 ]]; then
+            echo "Authorized release requires version 27.0.4, found $version" >&2
+            exit 1
+          fi
       - name: Build and verify universal release
         run: zsh release.sh
       - name: Verify release checksum
@@ -28,19 +38,46 @@ jobs:
           cmp THIRD-PARTY-NOTICES.md "$resources/THIRD-PARTY-NOTICES.txt"
           unzip -p "$archive" "$resources/LICENSE.txt" | cmp - LICENSE
           unzip -p "$archive" "$resources/THIRD-PARTY-NOTICES.txt" | cmp - THIRD-PARTY-NOTICES.md
+      - name: Verify the signed and tested app from the exact release ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
+          build=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' Resources/Info.plist)
+          extract=$(mktemp -d "$RUNNER_TEMP/config-cleaner-verify.XXXXXX")
+          ditto -x -k "releases/Config-Cleaner-$version-macOS-universal.zip" "$extract"
+          app="$extract/Config Cleaner.app"
+          codesign --verify --deep --strict "$app"
+          exe="$app/Contents/MacOS/ConfigCleaner"
+          lipo -verify_arch arm64 x86_64 "$exe"
+          [[ "$("$exe" --version)" == "v$version (build $build)" ]]
+          "$exe" --self-test
+      - name: Stage tested universal archive and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
+          archive="releases/Config-Cleaner-$version-macOS-universal.zip"
+          stage="$RUNNER_TEMP/config-cleaner-universal"
+          test -f "$archive"
+          test -f releases/SHA256SUMS.txt
+          if [[ -e "$stage" ]]; then
+            echo "Artifact staging path already exists: $stage" >&2
+            exit 1
+          fi
+          mkdir "$stage"
+          cp "$archive" releases/SHA256SUMS.txt "$stage/"
       - name: Upload tested universal archive and checksum
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: config-cleaner-universal
-          path: |
-            releases/*.zip
-            releases/SHA256SUMS.txt
+          path: ${{ runner.temp }}/config-cleaner-universal/
           if-no-files-found: error
           retention-days: 14
 
-  publish-27-0-3:
+  publish-27-0-4:
     # One-time authorized release; ordinary pushes and PRs never publish.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Release Config Cleaner 27.0.3'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Release Config Cleaner 27.0.4'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -51,21 +88,45 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Publish verified 27.0.3 artifacts without replacing existing releases
+      - name: Publish verified 27.0.4 artifacts without replacing existing releases
         shell: bash
         run: |
           set -euo pipefail
-          gh run download "$GITHUB_RUN_ID" --name config-cleaner-universal --dir "$RUNNER_TEMP/config-cleaner-release"
-          cd "$RUNNER_TEMP/config-cleaner-release"
-          archive=Config-Cleaner-27.0.3-macOS-universal.zip
-          test -f "$archive"
-          test -f SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
-          if gh release view v27.0.3 >/dev/null 2>&1; then
-            echo 'Release v27.0.3 already exists; refusing to replace it.' >&2
+          archive=Config-Cleaner-27.0.4-macOS-universal.zip
+          release_dir=$(mktemp -d "$RUNNER_TEMP/config-cleaner-release.XXXXXX")
+          gh run download "$GITHUB_RUN_ID" --name config-cleaner-universal --dir "$release_dir"
+          cd "$release_dir"
+          mapfile -t archives < <(find . -maxdepth 1 -type f -name '*.zip' -printf '%f\n')
+          if [[ "${#archives[@]}" -ne 1 || "${archives[0]}" != "$archive" ]]; then
+            echo "Artifact must contain only the authorized release archive: $archive" >&2
             exit 1
           fi
-          gh release create v27.0.3 "$archive" SHA256SUMS.txt \
+          test -f SHA256SUMS.txt
+          mapfile -t checksum_lines < SHA256SUMS.txt
+          if [[ "${#checksum_lines[@]}" -ne 1 ]]; then
+            echo 'SHA256SUMS.txt must contain exactly one checksum' >&2
+            exit 1
+          fi
+          read -r expected_digest checksum_archive trailing <<< "${checksum_lines[0]}"
+          if [[ ! "$expected_digest" =~ ^[0-9a-f]{64}$ || "$checksum_archive" != "$archive" || -n "${trailing:-}" ]]; then
+            echo "SHA256SUMS.txt must contain only the checksum for $archive" >&2
+            exit 1
+          fi
+          actual_digest=$(sha256sum "$archive")
+          actual_digest=${actual_digest%% *}
+          if [[ "$actual_digest" != "$expected_digest" ]]; then
+            echo "Checksum verification failed for $archive" >&2
+            exit 1
+          fi
+          if gh release view v27.0.4 >/dev/null 2>&1; then
+            echo 'Release v27.0.4 already exists; refusing to replace it.' >&2
+            exit 1
+          fi
+          gh release create v27.0.4 "$archive" SHA256SUMS.txt \
             --target "$GITHUB_SHA" \
-            --title "Config Cleaner 27.0.3" \
-            --notes "Renamed Config Cleaner; free personal and internal business use under the Limited Use License. Third-party notices and license are bundled. Native universal macOS 14+ build, ad-hoc signed and not notarized. Review all sanitized outputs before sharing; no production deployment. See README and CHANGELOG for details."
+            --title "Config Cleaner 27.0.4" \
+            --notes "Security and reliability update. Universal macOS 14+ build, ad hoc signed and not notarized. Review cleaned exports before sharing. See CHANGELOG.md for details."
+          check_dir=$(mktemp -d "$RUNNER_TEMP/config-cleaner-public.XXXXXX")
+          gh release download v27.0.4 --pattern "$archive" --pattern SHA256SUMS.txt --dir "$check_dir"
+          cmp SHA256SUMS.txt "$check_dir/SHA256SUMS.txt"
+          cmp "$archive" "$check_dir/$archive"
