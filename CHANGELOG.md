@@ -1,5 +1,12 @@
 # Changelog
 
+## 27.0.4 (build 11)
+
+- Improve Cisco credential and serial-number redaction.
+- Check addresses on import even when they already have an annotation.
+- Bound work during batch import, address mapping, and preview.
+- Bind file exports to the selected directory and verify the exact archive before publication.
+
 ## 27.0.3 (build 10)
 
 - Rename the application to Config Cleaner; retain the existing bundle identifier.

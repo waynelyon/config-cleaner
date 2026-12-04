@@ -22,10 +22,11 @@ final class AddressScheme {
         let value: String
         let bytes: [UInt8]
         var marked = false
+        var replacementRange: NSRange { marked ? NSRange(location:range.location - 1,length:range.length + 1) : range }
         var mask = false
         var wildcard = false
     }
-    static let pattern = #"(?i)(?<![\w.:])(?:(?:[0-9a-f]{0,4}:){2,}(?:[0-9]{1,3}\.){3}[0-9]{1,3}|(?:[0-9]{1,3}\.){3}[0-9]{1,3}|(?:[0-9a-f]{0,4}:){2,}[0-9a-f:]{0,4})(?![\w.:])"#
+    static let pattern = #"(?i)(?<![\w.:])(?:(?:[0-9a-f]{0,4}:){2,8}(?:[0-9]{1,3}\.){3}[0-9]{1,3}|(?:[0-9]{1,3}\.){3}[0-9]{1,3}|(?:[0-9a-f]{0,4}:){2,8}[0-9a-f:]{0,4})(?![\w.:])"#
     private static let tokenRegex = try! NSRegularExpression(pattern:pattern)
     var key4: UInt32 = 0
     var key6 = [UInt8](repeating:0,count:16)
@@ -67,26 +68,45 @@ final class AddressScheme {
         let acl = lower.contains("access-list") || lower.trimmingCharacters(in:.whitespaces).hasPrefix("permit ") || lower.trimmingCharacters(in:.whitespaces).hasPrefix("deny ")
         let addressList = lower.contains("name-server") || lower.contains("dns-server")
         for index in result.indices where result[index].bytes.count == 4 {
-            let prefix = ns.substring(to:result[index].range.location)
-            if prefix.range(of:#"(?i)\b(?:netmask|wildcard-mask|subnet-mask)\h+$"#,options:.regularExpression) != nil { result[index].mask = true; result[index].wildcard = prefix.lowercased().contains("wildcard-mask"); continue }
+            var end = result[index].replacementRange.location
+            while end > 0, ns.character(at:end - 1) == 32 || ns.character(at:end - 1) == 9 { end -= 1 }
+            if end < result[index].replacementRange.location {
+                var start = end
+                while start > 0, end - start < 14 {
+                    let unit = ns.character(at:start - 1)
+                    if !(unit == 45 || (65...90).contains(unit) || (97...122).contains(unit)) { break }
+                    start -= 1
+                }
+                let keyword = ns.substring(with:NSRange(location:start,length:end - start)).lowercased()
+                if ["netmask","wildcard-mask","subnet-mask"].contains(keyword) {
+                    result[index].mask = true
+                    result[index].wildcard = keyword == "wildcard-mask"
+                    continue
+                }
+            }
             guard index > 0, !addressList, !result[index-1].mask, result[index-1].bytes.count == 4 else { continue }
-            let gap = NSRange(location:NSMaxRange(result[index-1].range),length:result[index].range.location - NSMaxRange(result[index-1].range))
+            let gap = NSRange(location:NSMaxRange(result[index-1].range),length:result[index].replacementRange.location - NSMaxRange(result[index-1].range))
             guard ns.substring(with:gap).trimmingCharacters(in:.whitespaces).isEmpty else { continue }
             let n = number(result[index].bytes)
             if contiguous(n) || contiguous(~n) || acl { result[index].mask = true; result[index].wildcard = acl || !contiguous(n) }
         }
         return result
     }
-    init(_ configs: [String]) {
+    init(_ configs: [String], cancelled: () -> Bool = { false }) {
         var allowed4 = UInt32.max
         var allowed6 = [UInt8](repeating:255,count:16)
-        var values4: [[UInt8]] = [], values6: [[UInt8]] = []
+        // Only the IPv4 high bytes and the IPv6 ::/16 class affect candidate safety.
+        var firstOctets = Set<UInt8>()
+        var firstPairs = Set<UInt16>()
+        var lowIPv6 = Set<[UInt8]>()
+        var ipv6LabelOnly = false
         var found4 = false, found6 = false
         for config in configs {
             for line in config.components(separatedBy:.newlines) {
+                if cancelled() { return }
                 let tokens = Self.tokens(line)
                 let ns = line as NSString
-                for token in tokens where !token.marked {
+                for token in tokens {
                     if token.mask {
                         let raw = Self.number(token.bytes)
                         // Command context distinguishes ACL wildcards from identically spelled netmasks.
@@ -95,8 +115,21 @@ final class AddressScheme {
                         continue
                     }
                     if Self.special(token.bytes) { continue }
-                    if token.bytes.count == 4 { values4.append(token.bytes) } else { values6.append(token.bytes) }
-                    let suffix = ns.substring(from:NSMaxRange(token.range))
+                    if token.bytes.count == 4 {
+                        has4 = true
+                        firstOctets.insert(token.bytes[0])
+                        firstPairs.insert(UInt16(token.bytes[0]) << 8 | UInt16(token.bytes[1]))
+                    } else {
+                        has6 = true
+                        if !ipv6LabelOnly, token.bytes[0] == 0, token.bytes[1] == 0 {
+                            var pair = token.bytes
+                            pair[15] &= 0xfe
+                            lowIPv6.insert(pair)
+                            if lowIPv6.count > 65_536 { ipv6LabelOnly = true; lowIPv6.removeAll() }
+                        }
+                    }
+                    let offset = NSMaxRange(token.range)
+                    let suffix = ns.substring(with:NSRange(location:offset,length:min(4,ns.length - offset)))
                     if let match = suffix.range(of:#"^/\d{1,3}"#,options:.regularExpression), let prefix = Int(suffix[match].dropFirst()), prefix > 0 {
                         if token.bytes.count == 4 && prefix <= 32 { allowed4 &= Self.mask(prefix); found4 = true }
                         if token.bytes.count == 16 && prefix <= 128 {
@@ -107,7 +140,6 @@ final class AddressScheme {
                 }
             }
         }
-        has4 = !values4.isEmpty; has6 = !values6.isEmpty
         // Without a configured prefix, preserve at least /24 and /64 host portions.
         if !found4 { allowed4 &= Self.mask(24) }
         if !found6 { for i in 8..<16 { allowed6[i] = 0 } }
@@ -116,34 +148,53 @@ final class AddressScheme {
         var rng = SystemRandomNumberGenerator()
         func randomByte() -> UInt8 { UInt8.random(in: UInt8.min...UInt8.max, using: &rng) }
         if has4 {
+            let excluded: [UInt8] = [0,127] + Array(224...255)
+            let blocked = Set(firstOctets.flatMap { source in excluded.map { source ^ $0 } })
             for _ in 0..<512 {
+                if cancelled() { return }
                 let candidate = Self.number((0..<4).map { _ in randomByte() }) & allowed4
-                guard candidate != 0 else { continue }
-                if values4.allSatisfy({ !Self.special(Self.octets(Self.number($0) ^ candidate)) }) { key4 = candidate; break }
+                guard candidate != 0, !blocked.contains(UInt8(candidate >> 24)),
+                      !firstPairs.contains(UInt16(candidate >> 16) ^ 0xa9fe) else { continue }
+                key4 = candidate
+                break
             }
         }
-        if has6 {
+        if has6 && !ipv6LabelOnly {
             for _ in 0..<512 {
+                if cancelled() { return }
                 let candidate = allowed6.map { $0 & randomByte() }
                 guard candidate.contains(where: { $0 != 0 }) else { continue }
-                if values6.allSatisfy({ value in !Self.special(zip(value,candidate).map { $0 ^ $1 }) }) { key6 = candidate; break }
+                var pair = candidate
+                pair[15] &= 0xfe
+                if !lowIPv6.contains(pair) { key6 = candidate; break }
             }
         }
+    }
+    static func replacingAddresses(in line: String, where select: (Token) -> Bool, with replacement: (Token) -> String) -> String {
+        let source = line as NSString
+        var output = ""
+        var offset = 0
+        for token in tokens(line) where select(token) {
+            let range = token.replacementRange
+            output += source.substring(with:NSRange(location:offset,length:range.location - offset))
+            output += replacement(token)
+            offset = NSMaxRange(range)
+        }
+        return output + source.substring(from:offset)
     }
     func transform(_ text: String, label: (String) -> String) -> (String,Int) {
         var count = 0
         let lines = text.components(separatedBy:"\n").map { line -> String in
-            var result = line
-            for token in Self.tokens(line).reversed() where !token.marked && !token.mask && !Self.special(token.bytes) {
+            Self.replacingAddresses(in:line, where: { !$0.mask && !Self.special($0.bytes) }) { token in
                 let replacement: String
                 if token.bytes.count == 4 {
                     replacement = key4 == 0 ? label(Self.string(token.bytes)) : Self.string(Self.octets(Self.number(token.bytes) ^ key4))
                 } else {
                     replacement = key6.allSatisfy { $0 == 0 } ? label(Self.string(token.bytes)) : Self.string(zip(token.bytes,key6).map { $0 ^ $1 })
                 }
-                if let range = Range(token.range,in:result) { result.replaceSubrange(range,with:"*" + replacement); count += 1 }
+                count += 1
+                return "*" + replacement
             }
-            return result
         }
         return (lines.joined(separator:"\n"),count)
     }

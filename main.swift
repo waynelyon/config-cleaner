@@ -1,11 +1,14 @@
 import Cocoa
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
 // Compiled into the executable so an already-running older process cannot report a newly installed version.
-let appVersion = "27.0.3"
-let appBuild = "10"
+let appVersion = "27.0.4"
+let appBuild = "11"
 let appVersionLabel = "v\(appVersion) (build \(appBuild))"
+let snmpPrivacyAlgorithmPattern = #"(?:des|3des|aes(?:-(?:128|192|256)|\h+(?:128|192|256))?)"#
+let snmpPrivacyFieldPattern = #"\bpriv\h+"# + snmpPrivacyAlgorithmPattern + #"\h+(?:(?:0|6|7)\h+)?"#
 
 func replace(_ text: String, _ pattern: String, _ transform: (String) -> String) -> String {
     guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
@@ -95,7 +98,7 @@ final class Cleaner {
         }
         let patterns = [
             // IOS/IOS-XE/NX-OS and ASA password/secret commands, including type markers.
-            #"(?i)\b(?:password|secret|key-string|pre-shared-key|authentication-key|encryption-key|encrypted-password|wpa-psk|pac-key)\h+(?:(?:level\h+\d+|(?:0|5|6|7|8|9)|sha512|sha256|md5|pbkdf2|scrypt|clear|encrypted|ascii|hex)\h+)*"# + value,
+            #"(?i)\b(?:password|secret|key-string|pre-shared-key|authentication-key|encryption-key|encrypted-password|wpa-psk|pac-key)\h+(?:(?:level\h+\d+|(?:0|4|5|6|7|8|9)|sha512|sha256|md5|pbkdf2|scrypt|clear|encrypted|ascii|hex)\h+)*"# + value,
             #"(?i)\bsnmp-server\h+community\h+(?:(?:0|6|7)\h+)?"# + value,
             #"(?i)\b(?:tacacs-server|radius-server)\h+key\h+(?:(?:0|6|7)\h+)?"# + value,
             #"(?i)\bcrypto\h+isakmp\h+key\h+(?:(?:0|6|7)\h+)?"# + value,
@@ -105,7 +108,7 @@ final class Cleaner {
             #"(?i)^\h*key\h+(?:(?:0|6|7)\h+)?"# + value + #"(?=\h|$)"#,
             #"(?i)\bsnmp-server\h+host\h+\S+\h+(?:(?:traps|informs)\h+)?version\h+(?:1|2c)\h+"# + value,
             #"(?i)\bauth\h+(?:md5|sha|sha-1|sha-224|sha-256|sha-384|sha-512|sha256|sha512)\h+(?:(?:0|6|7)\h+)?"# + value,
-            #"(?i)\bpriv\h+(?:des|3des|aes(?:\h+(?:128|192|256))?)\h+(?:(?:0|6|7)\h+)?"# + value,
+            #"(?i)"# + snmpPrivacyFieldPattern + value,
             #"(?i)\b(?:https?|ftp)://[^\s/:@]+:(?<value>[^\s/@]+)@"#
         ]
         for pattern in patterns {
@@ -155,19 +158,33 @@ final class Cleaner {
             let pattern = #"(?im)(?:\b(?:processor board id|(?:system |chassis |device )?serial(?:[- ]number| no\.?)|license\h+udi\h+pid\h+\S+\h+sn)\h*[:=]?\h+|\bSN\h*:\h*)(?<serial>[A-Za-z0-9][A-Za-z0-9._/-]*)"#
             let regex = expression(pattern)
             let ns = result as NSString
-            let serials = Set(regex.matches(in:result,range:NSRange(location:0,length:ns.length)).map { ns.substring(with:$0.range(withName:"serial")) })
-            for match in regex.matches(in:result,range:NSRange(result.startIndex...,in:result)).reversed() {
-                if let range = Range(match.range(withName:"serial"),in:result) {
-                    result.replaceSubrange(range,with:"[REDACTED]"); counts[3] += 1
-                }
+            let fields = regex.matches(in:result,range:NSRange(location:0,length:ns.length))
+            let serials = Set(fields.map { ns.substring(with:$0.range(withName:"serial")) }).subtracting(["REDACTED"])
+            var serialOutput = ""
+            var offset = 0
+            for match in fields {
+                let field = match.range(withName:"serial")
+                serialOutput += ns.substring(with:NSRange(location:offset,length:field.location - offset)) + "[REDACTED]"
+                offset = NSMaxRange(field)
+                counts[3] += 1
             }
-            result = result.components(separatedBy:"\n").map { line in
-                guard line.range(of:#"(?i)^\h*(?:[!#]|description\h+|snmp-server\h+(?:location|contact)\h+)"#,options:.regularExpression) != nil else { return line }
-                var output = line
-                for serial in serials.sorted(by:{ $0.count > $1.count }) where serial != "REDACTED" {
-                    output = replace(output, #"(?<![A-Za-z0-9._/-])"# + NSRegularExpression.escapedPattern(for:serial) + #"(?![A-Za-z0-9._/-])"#) { _ in self.counts[3] += 1; return "[REDACTED]" }
+            serialOutput += ns.substring(from:offset)
+            let token = expression(#"[A-Za-z0-9._/-]+"#)
+            let freeText = expression(#"(?i)^\h*(?:[!#]|description\h+|snmp-server\h+(?:location|contact)\h+)"#)
+            if serials.isEmpty { return serialOutput }
+            result = serialOutput.components(separatedBy:"\n").map { line in
+                let source = line as NSString
+                let full = NSRange(location:0,length:source.length)
+                guard freeText.firstMatch(in:line,range:full) != nil else { return line }
+                var cleaned = ""
+                var offset = 0
+                token.enumerateMatches(in:line,range:full) { match,_,_ in
+                    guard let range = match?.range, serials.contains(source.substring(with:range)) else { return }
+                    cleaned += source.substring(with:NSRange(location:offset,length:range.location - offset)) + "[REDACTED]"
+                    offset = NSMaxRange(range)
+                    self.counts[3] += 1
                 }
-                return output
+                return cleaned + source.substring(from:offset)
             }.joined(separator:"\n")
         }
         return result
@@ -175,7 +192,11 @@ final class Cleaner {
     var hosts: [String:String] = [:], ips: [String:String] = [:]
     func alias(_ value: String, host: Bool) -> String {
         if host { let value = value.lowercased(); if hosts[value] == nil { hosts[value] = "DEVICE_\(hosts.count + 1)" }; return hosts[value]! }
-        if ips[value] == nil { ips[value] = "IP_\(ips.count + 1)" }; return ips[value]!
+        if let existing = ips[value] { return existing }
+        guard ips.count < 100_000 else { return "[IP REDACTED]" }
+        let next = "IP_\(ips.count + 1)"
+        ips[value] = next
+        return next
     }
     func discoverHosts(_ input: String) {
         let regex = expression( #"(?im)^\x{FEFF}?\h*(?:hostname|switchname)\h+(\S+)"#)
@@ -230,14 +251,12 @@ final class Cleaner {
             counts[1] = result.1
         } else if addresses {
             text = text.components(separatedBy:"\n").map { line in
-                var result = line
-                for token in AddressScheme.tokens(line).reversed() where !token.marked && addressSelection.includes(token.bytes) && !token.mask && !AddressScheme.special(token.bytes) {
-                    if let range = Range(token.range,in:result) {
-                        result.replaceSubrange(range,with:(marked ? "*" : "") + alias(AddressScheme.string(token.bytes),host:false))
-                        counts[1] += 1
-                    }
+                AddressScheme.replacingAddresses(in:line, where: {
+                    addressSelection.includes($0.bytes) && !$0.mask && !AddressScheme.special($0.bytes)
+                }) { token in
+                    counts[1] += 1
+                    return (marked || token.marked ? "*" : "") + alias(AddressScheme.string(token.bytes),host:false)
                 }
-                return result
             }.joined(separator:"\n")
         }
         return crOnly ? text.replacingOccurrences(of:"\n",with:"\r") : text
@@ -247,6 +266,97 @@ func cleanName(_ url: URL) -> String {
     let ext = url.pathExtension
     let stem = url.deletingPathExtension().lastPathComponent
     return stem + "-clean" + (ext.isEmpty ? "" : "." + ext)
+}
+
+private func posixError(_ code: Int32 = errno) -> NSError {
+    NSError(domain:NSPOSIXErrorDomain,code:Int(code),userInfo:nil)
+}
+
+// Keep export authorization attached to the directory object that was opened,
+// rather than resolving the user-selected pathname again for every file.
+private final class ExportDirectory {
+    private let descriptor: Int32
+    private let url: URL
+    private let device: dev_t
+    private let inode: ino_t
+
+    init(_ folder: URL) throws {
+        guard folder.isFileURL else { throw CocoaError(.fileNoSuchFile) }
+        let url = folder.standardizedFileURL
+        let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path,O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        }
+        guard descriptor >= 0 else { throw posixError() }
+
+        var opened = stat()
+        guard fstat(descriptor,&opened) == 0 else {
+            let error = posixError(); Darwin.close(descriptor); throw error
+        }
+        guard (opened.st_mode & S_IFMT) == S_IFDIR else {
+            Darwin.close(descriptor); throw posixError(ENOTDIR)
+        }
+
+        var current = stat()
+        let pathResult = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return lstat(path,&current)
+        }
+        guard pathResult == 0, (current.st_mode & S_IFMT) == S_IFDIR,
+              current.st_dev == opened.st_dev, current.st_ino == opened.st_ino else {
+            let error = pathResult == 0 ? posixError(ESTALE) : posixError()
+            Darwin.close(descriptor); throw error
+        }
+
+        self.descriptor = descriptor
+        self.url = url
+        self.device = opened.st_dev
+        self.inode = opened.st_ino
+    }
+
+    deinit { Darwin.close(descriptor) }
+
+    private func validatePath() throws {
+        var current = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return lstat(path,&current)
+        }
+        guard result == 0 else { throw posixError() }
+        guard (current.st_mode & S_IFMT) == S_IFDIR,
+              current.st_dev == device, current.st_ino == inode else { throw posixError(ESTALE) }
+    }
+
+    // Returns false for a collision so callers can preserve the existing numbered-name behavior.
+    func create(_ data: Data, named name: String) throws -> Bool {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+            throw posixError(EINVAL)
+        }
+        try validatePath()
+        let fileDescriptor = name.withCString {
+            openat(descriptor,$0,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,mode_t(0o600))
+        }
+        guard fileDescriptor >= 0 else {
+            if errno == EEXIST { return false }
+            throw posixError()
+        }
+        defer { Darwin.close(fileDescriptor) }
+
+        try data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let written = Darwin.write(fileDescriptor,bytes.baseAddress!.advanced(by:offset),bytes.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw posixError()
+                }
+                guard written > 0 else { throw posixError(EIO) }
+                offset += written
+            }
+        }
+        try validatePath()
+        return true
+    }
 }
 
 struct ConfigFile: Identifiable {
@@ -364,7 +474,7 @@ final class Model: ObservableObject {
     }
     var ready: [ConfigFile] { files.filter { $0.error == nil } }
     var totals: [Int] { (0..<4).map { index in ready.reduce(0) { $0 + $1.counts[index] } } }
-    static func readConfiguration(_ url: URL, limit: Int = 20_000_000) throws -> String {
+    static func readConfiguration(_ url: URL, limit: Int = 20_000_000, charge: (Int) -> Void = { _ in }) throws -> String {
         let attrs = try url.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey])
         guard attrs.isRegularFile == true, (attrs.fileSize ?? 0) <= limit else { throw CocoaError(.fileReadTooLarge) }
         let handle = try FileHandle(forReadingFrom:url)
@@ -372,6 +482,7 @@ final class Model: ObservableObject {
         var data = Data()
         while data.count <= limit {
             guard let chunk = try handle.read(upToCount:min(65536,limit + 1 - data.count)), !chunk.isEmpty else { break }
+            charge(chunk.count)
             data.append(chunk)
         }
         guard data.count <= limit else { throw CocoaError(.fileReadTooLarge) }
@@ -380,34 +491,47 @@ final class Model: ObservableObject {
     }
     func add(_ urls: [URL]) {
         var queuedBytes = ready.reduce(0) { $0 + $1.original.utf8.count }
-        var queueFull = false
+        var remainingWork = max(0,maximumBatchBytes - queuedBytes)
+        var limitNotice = ""
         for url in urls where url.isFileURL && !files.contains(where: { $0.url == url }) {
-            guard files.count < maximumFiles else { queueFull = true; break }
+            guard files.count < maximumFiles else { limitNotice = "Queue"; break }
+            guard remainingWork > 0, queuedBytes < maximumBatchBytes else { limitNotice = "Import"; break }
             var file = ConfigFile(url:url,outputName:cleanName(url))
             do {
-                let text = try Self.readConfiguration(url)
+                let text = try Self.readConfiguration(url,limit:min(20_000_000,remainingWork,maximumBatchBytes - queuedBytes)) {
+                    remainingWork = max(0,remainingWork - $0)
+                }
+                var lineBytes = 0, lineCount = 1
+                for byte in text.utf8 {
+                    if byte == 10 || byte == 13 { lineBytes = 0; lineCount += 1 }
+                    else { lineBytes += 1 }
+                    if lineBytes > 65_536 || lineCount > 400_000 { throw CocoaError(.fileReadTooLarge) }
+                }
                 if text.utf8.count > maximumBatchBytes - queuedBytes {
                     file.error = "Batch size limit reached. Remove files before adding this configuration."
                 } else {
                     file.original = text; queuedBytes += text.utf8.count
                 }
-            } catch { file.error = "Could not read this file. Select a text configuration under 20 MB." }
+            } catch { file.error = "Could not read this file. Check file and line size. Batch limit may be reached." }
             files.append(file)
         }
         if selected == nil { selected = files.first?.id }
-        importNotice = queueFull ? " • Queue limit reached; remaining files were not added" : ""
+        importNotice = limitNotice.isEmpty ? "" : " • \(limitNotice) limit reached; remaining files were not added"
         refresh()
     }
-    private static func cleanFiles(_ input: [ConfigFile], host: Bool, ip: Bool, schemeMode: Bool, secret: Bool, identityOptions: IdentityOptions, addressSelection: AddressSelection, anonymousNames: Bool, redactUsernames: Bool, redactMACs: Bool, redactCircuitIDs: Bool) -> ([ConfigFile],String) {
+    private static func cleanFiles(_ input: [ConfigFile], host: Bool, ip: Bool, schemeMode: Bool, secret: Bool, identityOptions: IdentityOptions, addressSelection: AddressSelection, anonymousNames: Bool, redactUsernames: Bool, redactMACs: Bool, redactCircuitIDs: Bool, cancelled: () -> Bool = { false }) -> ([ConfigFile],String) {
         var files = input
         let ready = files.filter { $0.error == nil }
         let cleaner = Cleaner()
-        let scheme = ip && schemeMode && addressSelection.all ? AddressScheme(ready.map { $0.original }) : nil
+        let scheme = ip && schemeMode && addressSelection.all ? AddressScheme(ready.map { $0.original },cancelled:cancelled) : nil
         let mappingNote = ip && schemeMode && !addressSelection.all ? "Selective IP redaction uses labels to avoid collisions with retained addresses." : (scheme?.warning ?? "")
-        if host { for file in ready { cleaner.discoverHosts(file.original) } }
+        if host { for file in ready {
+            if cancelled() { return (input,"") }; cleaner.discoverHosts(file.original)
+        } }
         var names = Set<String>()
         var deviceNumber = 0
         for index in files.indices {
+            if cancelled() { return (input,"") }
             guard files[index].error == nil else { continue }
             files[index].cleaned = cleaner.clean(files[index].original,hostname:host,addresses:ip,secrets:secret,scheme:scheme,marked:true,identityOptions:identityOptions,addressSelection:addressSelection)
             files[index].counts = cleaner.counts
@@ -446,7 +570,7 @@ final class Model: ObservableObject {
         let operation = BlockOperation()
         operation.addExecutionBlock { [weak operation] in
             guard let operation = operation, !operation.isCancelled else { return }
-            let result = Self.cleanFiles(snapshot,host:host,ip:ip,schemeMode:schemeMode,secret:secret,identityOptions:identityOptions,addressSelection:addressSelection,anonymousNames:anonymousNames,redactUsernames:redactUsernames,redactMACs:redactMACs,redactCircuitIDs:redactCircuitIDs)
+            let result = Self.cleanFiles(snapshot,host:host,ip:ip,schemeMode:schemeMode,secret:secret,identityOptions:identityOptions,addressSelection:addressSelection,anonymousNames:anonymousNames,redactUsernames:redactUsernames,redactMACs:redactMACs,redactCircuitIDs:redactCircuitIDs,cancelled:{ operation.isCancelled })
             DispatchQueue.main.async {
                 guard !operation.isCancelled else { return }
                 apply(result.0,result.1)
@@ -515,13 +639,17 @@ final class Model: ObservableObject {
     // Check each keyword's following value independently; never suppress an entire line
     // merely because an unrelated field was redacted. Only line numbers leave this helper.
     static func secretLineNumbers(_ text: String) -> [Int] {
-        let regex = try! NSRegularExpression(pattern:#"(?i)\b(?:api[-_ ]?key|access[-_ ]?token|client[-_ ]?secret|password|secret|community|private[-_ ]?key|key-string|pre-shared-key|idtoken)\b(?:\h*[:=]\h*|\h+)(?:(?:0|3|5|6|7|8|9|ascii|hex|clear|encrypted|md5|sha256|scrypt)\h+)*(\[REDACTED\](?=\h|$)|[^\h\r\n]+)"#)
+        let genericField = #"\b(?:api[-_ ]?key|access[-_ ]?token|client[-_ ]?secret|password|secret|community|private[-_ ]?key|key-string|pre-shared-key|idtoken)\b(?:\h*[:=]\h*|\h+)(?:(?:0|3|4|5|6|7|8|9|ascii|hex|clear|encrypted|md5|sha256|scrypt)\h+)*"#
+        let snmpPrivacyField = #"^\h*snmp-server\h+user\b[^\r\n]*?"# + snmpPrivacyFieldPattern
+        let regex = try! NSRegularExpression(pattern:#"(?i)(?:"# + genericField + "|" + snmpPrivacyField + #")(\[REDACTED\](?=\h|$)|[^\h\r\n]+)"#)
+        // A marker mistaken for the value can leave a second password/secret token after [REDACTED].
+        let trailingValue = try! NSRegularExpression(pattern:#"(?i)\b(?:password|secret)\b(?:\h*[:=]\h*|\h+)(?:(?:0|3|4|5|6|7|8|9|ascii|hex|clear|encrypted|md5|sha256|scrypt)\h+)*\[REDACTED\]\h+\S+"#)
         let normalized = text.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
         return normalized.components(separatedBy:"\n").enumerated().compactMap { index,line in
             let suspicious = regex.matches(in:line,range:NSRange(line.startIndex...,in:line)).contains { match in
                 guard let range = Range(match.range(at:1),in:line) else { return true }
                 return line[range] != "[REDACTED]"
-            }
+            } || trailingValue.firstMatch(in:line,range:NSRange(line.startIndex...,in:line)) != nil
             return suspicious ? index + 1 : nil
         }
     }
@@ -558,22 +686,25 @@ final class Model: ObservableObject {
             let alert = NSAlert(); alert.messageText = status; alert.informativeText = error.localizedDescription; alert.runModal()
         }
     }
-    func export(to folder: URL) throws -> [URL] {
+    func export(to folder: URL, afterFileSaved: ((Int) -> Void)? = nil) throws -> [URL] {
         guard !isProcessing else { throw CocoaError(.userCancelled) }
         var saved: [URL] = []
         do {
+            let directory = try ExportDirectory(folder)
             for (fileIndex,file) in ready.enumerated() {
                 let safeName = anonymousNames ? "device-\(fileIndex + 1)-clean.cfg" : file.outputName
-                var destination = folder.appendingPathComponent(safeName); var index = 2
-                while FileManager.default.fileExists(atPath:destination.path) {
+                let contents = Data(exportText(file).utf8)
+                var destinationName = safeName; var index = 2
+                while try !directory.create(contents,named:destinationName) {
                     let ext = file.url.pathExtension
-                    let collisionName = anonymousNames ? "device-\(fileIndex + 1)-\(index)-clean.cfg" : file.url.deletingPathExtension().lastPathComponent + "-\(index)-clean" + (ext.isEmpty ? "" : "." + ext)
-                    destination = folder.appendingPathComponent(collisionName); index += 1
+                    destinationName = anonymousNames ? "device-\(fileIndex + 1)-\(index)-clean.cfg" : file.url.deletingPathExtension().lastPathComponent + "-\(index)-clean" + (ext.isEmpty ? "" : "." + ext)
+                    index += 1
                 }
-                try Data(exportText(file).utf8).write(to:destination,options:.withoutOverwriting)
+                let destination = folder.appendingPathComponent(destinationName)
                 saved.append(destination)
                 rememberFolder(folder,for:.output)
                 if let i = files.firstIndex(where: { $0.id == file.id }) { files[i].outputName = destination.lastPathComponent }
+                afterFileSaved?(saved.count)
             }
             status = "Saved \(saved.count) clean files to \(folder.lastPathComponent)"
             return saved
@@ -594,10 +725,14 @@ struct DiffInfo {
     init(_ before: String, _ after: String) {
         // Bound diff work; exported files always contain the full output.
         func preview(_ text: String) -> ([String],Bool) {
-            let prefix = String(text.prefix(200_001))
-            let normalized = String(prefix.prefix(200_000)).replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
+            let bytes = text.utf8
+            var end = bytes.index(bytes.startIndex,offsetBy:200_000,limitedBy:bytes.endIndex) ?? bytes.endIndex
+            let hitByteLimit = end < bytes.endIndex
+            // End at a complete Unicode scalar; never count unbounded grapheme clusters.
+            while end < bytes.endIndex && bytes[end] & 0xc0 == 0x80 { end = bytes.index(before:end) }
+            let normalized = String(decoding:bytes[..<end],as:UTF8.self).replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
             let lines = normalized.split(separator:"\n",maxSplits:2000,omittingEmptySubsequences:false)
-            return (lines.prefix(2000).map(String.init), prefix.count > 200_000 || lines.count > 2000)
+            return (lines.prefix(2000).map(String.init),hitByteLimit || lines.count > 2000)
         }
         let a = preview(before), b = preview(after)
         original = a.0; cleaned = b.0; truncated = a.1 || b.1
@@ -687,7 +822,7 @@ struct ReviewView: View {
                         .frame(maxWidth:.infinity,alignment:.leading)
                 }.frame(maxHeight:64)
             }
-            if diff.truncated { Text("Preview limited to the first 2,000 lines / 200,000 characters. Export includes the complete file.").font(.system(size:12)).foregroundColor(.secondary) }
+            if diff.truncated { Text("Preview limited to the first 2,000 lines / 200,000 UTF-8 bytes. Export includes the complete file.").font(.system(size:12)).foregroundColor(.secondary) }
         }
     }
     func pane(_ title: String, subtitle: String, lines: [String], changes: Set<Int>, original: Bool) -> some View {
@@ -969,7 +1104,7 @@ if CommandLine.arguments.contains("--version") {
         assert(cleaner.clean(source,hostname:false,addresses:false,secrets:true) == expected)
         assert(cleaner.clean(expected,hostname:false,addresses:false,secrets:true) == expected)
     }
-    assert(appVersionLabel == "v27.0.3 (build 10)")
+    assert(appVersionLabel == "v27.0.4 (build 11)")
     let suite = "local.cisco.configcleaner.tests." + UUID().uuidString
     let store = UserDefaults(suiteName:suite)!
     let firstLaunch = Model(defaults:store)
