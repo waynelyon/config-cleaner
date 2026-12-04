@@ -17,6 +17,8 @@ func runCoverageTests() {
     assert(Model.secretLineNumbers("username [REDACTED] api_key DEMO_TOKEN\r\npassword [REDACTED]\r\nclient_secret=DEMO") == [1,3])
     assert(Model.secretLineNumbers("password 7 [REDACTED] secret 9 DEMO") == [1])
     assert(Model.secretLineNumbers("password [REDACTED]DEMO") == [1])
+    assert(Model.secretLineNumbers("username admin secret 4 TYPE4_HASH_VALUE") == [1])
+    assert(Model.secretLineNumbers("username admin secret 4 [REDACTED]\r\nusername admin secret [REDACTED] TYPE4_HASH_VALUE") == [2])
     assert(Model.extraIdentityRedaction("User-Name = alice",macs:false,circuits:false) == "User-Name = [REDACTED]")
     let identities = Model.extraIdentityResult("snmp-server user alice GROUP v3 auth sha [REDACTED]\nppp pap sent-username bob password [REDACTED]\nsnmp-server host 192.0.2.1 version 3 priv carol\nUser name: dave",usernames:true,macs:false,circuits:false)
     assert(identities.1 == 4 && !identities.0.contains("alice") && !identities.0.contains("bob") && !identities.0.contains("carol") && !identities.0.contains("dave"))
@@ -124,6 +126,8 @@ func runCoverageTests() {
     expectSecret("password strength", "password [REDACTED]")
     expectSecret("username password secret 9 DEMO_HASH", "username password secret 9 [REDACTED]")
     expectSecret("username secret password 0 DEMO_SECRET", "username secret password 0 [REDACTED]")
+    expectSecret("username admin secret 4 TYPE4_HASH_VALUE", "username admin secret 4 [REDACTED]")
+    expectSecret("username\tadmin\tpassword\t4\tTYPE4_TAB_HASH\r\n", "username\tadmin\tpassword\t4\t[REDACTED]\r\n")
     let cases: [(String,String)] = [
         ("ip ospf message-digest-key 1 7 md5 DEMO_KEY", "ip ospf message-digest-key 1 7 md5 [REDACTED]"),
         ("ip ospf message-digest-key 1 md5 3 DEMO_KEY", "ip ospf message-digest-key 1 md5 3 [REDACTED]"),
@@ -202,6 +206,12 @@ func runCoverageTests() {
         model.secret = false; model.refresh()
         assert(model.files[0].cleaned.contains("username admin password 0 SAME_FILE_SECRET"))
     }
+    let type4Model = Model()
+    type4Model.files = [ConfigFile(url:URL(fileURLWithPath:"/tmp/type4.cfg"),original:"username\tadmin\tsecret\t4\tTYPE4_EXPORT_HASH\r\n",outputName:"")]
+    type4Model.aiSafePreset()
+    assert(!type4Model.files[0].cleaned.contains("TYPE4_EXPORT_HASH"))
+    assert(type4Model.files[0].cleaned.contains("secret\t4\t[REDACTED]") && type4Model.files[0].flaggedLines.isEmpty)
+    assert(!type4Model.exportText(type4Model.files[0]).contains("TYPE4_EXPORT_HASH"))
     let aliases = Cleaner()
     aliases.discoverHosts("hostname long-router-name\nhostname DEVICE_1")
     assert(aliases.clean("hostname long-router-name\nhostname DEVICE_1",hostname:true,addresses:false,secrets:false) == "hostname DEVICE_1\nhostname DEVICE_2")

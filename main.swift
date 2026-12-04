@@ -95,7 +95,7 @@ final class Cleaner {
         }
         let patterns = [
             // IOS/IOS-XE/NX-OS and ASA password/secret commands, including type markers.
-            #"(?i)\b(?:password|secret|key-string|pre-shared-key|authentication-key|encryption-key|encrypted-password|wpa-psk|pac-key)\h+(?:(?:level\h+\d+|(?:0|5|6|7|8|9)|sha512|sha256|md5|pbkdf2|scrypt|clear|encrypted|ascii|hex)\h+)*"# + value,
+            #"(?i)\b(?:password|secret|key-string|pre-shared-key|authentication-key|encryption-key|encrypted-password|wpa-psk|pac-key)\h+(?:(?:level\h+\d+|(?:0|4|5|6|7|8|9)|sha512|sha256|md5|pbkdf2|scrypt|clear|encrypted|ascii|hex)\h+)*"# + value,
             #"(?i)\bsnmp-server\h+community\h+(?:(?:0|6|7)\h+)?"# + value,
             #"(?i)\b(?:tacacs-server|radius-server)\h+key\h+(?:(?:0|6|7)\h+)?"# + value,
             #"(?i)\bcrypto\h+isakmp\h+key\h+(?:(?:0|6|7)\h+)?"# + value,
@@ -515,13 +515,15 @@ final class Model: ObservableObject {
     // Check each keyword's following value independently; never suppress an entire line
     // merely because an unrelated field was redacted. Only line numbers leave this helper.
     static func secretLineNumbers(_ text: String) -> [Int] {
-        let regex = try! NSRegularExpression(pattern:#"(?i)\b(?:api[-_ ]?key|access[-_ ]?token|client[-_ ]?secret|password|secret|community|private[-_ ]?key|key-string|pre-shared-key|idtoken)\b(?:\h*[:=]\h*|\h+)(?:(?:0|3|5|6|7|8|9|ascii|hex|clear|encrypted|md5|sha256|scrypt)\h+)*(\[REDACTED\](?=\h|$)|[^\h\r\n]+)"#)
+        let regex = try! NSRegularExpression(pattern:#"(?i)\b(?:api[-_ ]?key|access[-_ ]?token|client[-_ ]?secret|password|secret|community|private[-_ ]?key|key-string|pre-shared-key|idtoken)\b(?:\h*[:=]\h*|\h+)(?:(?:0|3|4|5|6|7|8|9|ascii|hex|clear|encrypted|md5|sha256|scrypt)\h+)*(\[REDACTED\](?=\h|$)|[^\h\r\n]+)"#)
+        // A marker mistaken for the value can leave a second password/secret token after [REDACTED].
+        let trailingValue = try! NSRegularExpression(pattern:#"(?i)\b(?:password|secret)\b(?:\h*[:=]\h*|\h+)(?:(?:0|3|4|5|6|7|8|9|ascii|hex|clear|encrypted|md5|sha256|scrypt)\h+)*\[REDACTED\]\h+\S+"#)
         let normalized = text.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
         return normalized.components(separatedBy:"\n").enumerated().compactMap { index,line in
             let suspicious = regex.matches(in:line,range:NSRange(line.startIndex...,in:line)).contains { match in
                 guard let range = Range(match.range(at:1),in:line) else { return true }
                 return line[range] != "[REDACTED]"
-            }
+            } || trailingValue.firstMatch(in:line,range:NSRange(line.startIndex...,in:line)) != nil
             return suspicious ? index + 1 : nil
         }
     }
