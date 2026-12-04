@@ -13,6 +13,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Build and test native app
         run: zsh build.sh
+      - name: Require authorized release version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'Release Config Cleaner 27.0.3'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
+          if [[ "$version" != 27.0.3 ]]; then
+            echo "Authorized release requires version 27.0.3, found $version" >&2
+            exit 1
+          fi
       - name: Build and verify universal release
         run: zsh release.sh
       - name: Verify release checksum
@@ -28,13 +38,26 @@ jobs:
           cmp THIRD-PARTY-NOTICES.md "$resources/THIRD-PARTY-NOTICES.txt"
           unzip -p "$archive" "$resources/LICENSE.txt" | cmp - LICENSE
           unzip -p "$archive" "$resources/THIRD-PARTY-NOTICES.txt" | cmp - THIRD-PARTY-NOTICES.md
+      - name: Stage tested universal archive and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' Resources/Info.plist)
+          archive="releases/Config-Cleaner-$version-macOS-universal.zip"
+          stage="$RUNNER_TEMP/config-cleaner-universal"
+          test -f "$archive"
+          test -f releases/SHA256SUMS.txt
+          if [[ -e "$stage" ]]; then
+            echo "Artifact staging path already exists: $stage" >&2
+            exit 1
+          fi
+          mkdir "$stage"
+          cp "$archive" releases/SHA256SUMS.txt "$stage/"
       - name: Upload tested universal archive and checksum
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: config-cleaner-universal
-          path: |
-            releases/*.zip
-            releases/SHA256SUMS.txt
+          path: ${{ runner.temp }}/config-cleaner-universal/
           if-no-files-found: error
           retention-days: 14
 
@@ -55,12 +78,32 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh run download "$GITHUB_RUN_ID" --name config-cleaner-universal --dir "$RUNNER_TEMP/config-cleaner-release"
-          cd "$RUNNER_TEMP/config-cleaner-release"
           archive=Config-Cleaner-27.0.3-macOS-universal.zip
-          test -f "$archive"
+          release_dir=$(mktemp -d "$RUNNER_TEMP/config-cleaner-release.XXXXXX")
+          gh run download "$GITHUB_RUN_ID" --name config-cleaner-universal --dir "$release_dir"
+          cd "$release_dir"
+          mapfile -t archives < <(find . -maxdepth 1 -type f -name '*.zip' -printf '%f\n')
+          if [[ "${#archives[@]}" -ne 1 || "${archives[0]}" != "$archive" ]]; then
+            echo "Artifact must contain only the authorized release archive: $archive" >&2
+            exit 1
+          fi
           test -f SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
+          mapfile -t checksum_lines < SHA256SUMS.txt
+          if [[ "${#checksum_lines[@]}" -ne 1 ]]; then
+            echo 'SHA256SUMS.txt must contain exactly one checksum' >&2
+            exit 1
+          fi
+          read -r expected_digest checksum_archive trailing <<< "${checksum_lines[0]}"
+          if [[ ! "$expected_digest" =~ ^[0-9a-f]{64}$ || "$checksum_archive" != "$archive" || -n "${trailing:-}" ]]; then
+            echo "SHA256SUMS.txt must contain only the checksum for $archive" >&2
+            exit 1
+          fi
+          actual_digest=$(sha256sum "$archive")
+          actual_digest=${actual_digest%% *}
+          if [[ "$actual_digest" != "$expected_digest" ]]; then
+            echo "Checksum verification failed for $archive" >&2
+            exit 1
+          fi
           if gh release view v27.0.3 >/dev/null 2>&1; then
             echo 'Release v27.0.3 already exists; refusing to replace it.' >&2
             exit 1
