@@ -1,4 +1,5 @@
 import Cocoa
+import Darwin
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -247,6 +248,97 @@ func cleanName(_ url: URL) -> String {
     let ext = url.pathExtension
     let stem = url.deletingPathExtension().lastPathComponent
     return stem + "-clean" + (ext.isEmpty ? "" : "." + ext)
+}
+
+private func posixError(_ code: Int32 = errno) -> NSError {
+    NSError(domain:NSPOSIXErrorDomain,code:Int(code),userInfo:nil)
+}
+
+// Keep export authorization attached to the directory object that was opened,
+// rather than resolving the user-selected pathname again for every file.
+private final class ExportDirectory {
+    private let descriptor: Int32
+    private let url: URL
+    private let device: dev_t
+    private let inode: ino_t
+
+    init(_ folder: URL) throws {
+        guard folder.isFileURL else { throw CocoaError(.fileNoSuchFile) }
+        let url = folder.standardizedFileURL
+        let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path,O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        }
+        guard descriptor >= 0 else { throw posixError() }
+
+        var opened = stat()
+        guard fstat(descriptor,&opened) == 0 else {
+            let error = posixError(); Darwin.close(descriptor); throw error
+        }
+        guard (opened.st_mode & S_IFMT) == S_IFDIR else {
+            Darwin.close(descriptor); throw posixError(ENOTDIR)
+        }
+
+        var current = stat()
+        let pathResult = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return lstat(path,&current)
+        }
+        guard pathResult == 0, (current.st_mode & S_IFMT) == S_IFDIR,
+              current.st_dev == opened.st_dev, current.st_ino == opened.st_ino else {
+            let error = pathResult == 0 ? posixError(ESTALE) : posixError()
+            Darwin.close(descriptor); throw error
+        }
+
+        self.descriptor = descriptor
+        self.url = url
+        self.device = opened.st_dev
+        self.inode = opened.st_ino
+    }
+
+    deinit { Darwin.close(descriptor) }
+
+    private func validatePath() throws {
+        var current = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return lstat(path,&current)
+        }
+        guard result == 0 else { throw posixError() }
+        guard (current.st_mode & S_IFMT) == S_IFDIR,
+              current.st_dev == device, current.st_ino == inode else { throw posixError(ESTALE) }
+    }
+
+    // Returns false for a collision so callers can preserve the existing numbered-name behavior.
+    func create(_ data: Data, named name: String) throws -> Bool {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else {
+            throw posixError(EINVAL)
+        }
+        try validatePath()
+        let fileDescriptor = name.withCString {
+            openat(descriptor,$0,O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,mode_t(0o666))
+        }
+        guard fileDescriptor >= 0 else {
+            if errno == EEXIST { return false }
+            throw posixError()
+        }
+        defer { Darwin.close(fileDescriptor) }
+
+        try data.withUnsafeBytes { bytes in
+            var offset = 0
+            while offset < bytes.count {
+                let written = Darwin.write(fileDescriptor,bytes.baseAddress!.advanced(by:offset),bytes.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw posixError()
+                }
+                guard written > 0 else { throw posixError(EIO) }
+                offset += written
+            }
+        }
+        try validatePath()
+        return true
+    }
 }
 
 struct ConfigFile: Identifiable {
@@ -558,22 +650,25 @@ final class Model: ObservableObject {
             let alert = NSAlert(); alert.messageText = status; alert.informativeText = error.localizedDescription; alert.runModal()
         }
     }
-    func export(to folder: URL) throws -> [URL] {
+    func export(to folder: URL, afterFileSaved: ((Int) -> Void)? = nil) throws -> [URL] {
         guard !isProcessing else { throw CocoaError(.userCancelled) }
         var saved: [URL] = []
         do {
+            let directory = try ExportDirectory(folder)
             for (fileIndex,file) in ready.enumerated() {
                 let safeName = anonymousNames ? "device-\(fileIndex + 1)-clean.cfg" : file.outputName
-                var destination = folder.appendingPathComponent(safeName); var index = 2
-                while FileManager.default.fileExists(atPath:destination.path) {
+                let contents = Data(exportText(file).utf8)
+                var destinationName = safeName; var index = 2
+                while try !directory.create(contents,named:destinationName) {
                     let ext = file.url.pathExtension
-                    let collisionName = anonymousNames ? "device-\(fileIndex + 1)-\(index)-clean.cfg" : file.url.deletingPathExtension().lastPathComponent + "-\(index)-clean" + (ext.isEmpty ? "" : "." + ext)
-                    destination = folder.appendingPathComponent(collisionName); index += 1
+                    destinationName = anonymousNames ? "device-\(fileIndex + 1)-\(index)-clean.cfg" : file.url.deletingPathExtension().lastPathComponent + "-\(index)-clean" + (ext.isEmpty ? "" : "." + ext)
+                    index += 1
                 }
-                try Data(exportText(file).utf8).write(to:destination,options:.withoutOverwriting)
+                let destination = folder.appendingPathComponent(destinationName)
                 saved.append(destination)
                 rememberFolder(folder,for:.output)
                 if let i = files.firstIndex(where: { $0.id == file.id }) { files[i].outputName = destination.lastPathComponent }
+                afterFileSaved?(saved.count)
             }
             status = "Saved \(saved.count) clean files to \(folder.lastPathComponent)"
             return saved

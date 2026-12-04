@@ -58,6 +58,35 @@ func runCoverageTests() {
     assert((try? exportModel.export(to:exportFolder)) == nil)
     assert(exportModel.status == "Saved 1 files before an error")
     assert(FileManager.default.fileExists(atPath:exportFolder.appendingPathComponent("partial-clean.cfg").path))
+    let swapRoot = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let selectedFolder = swapRoot.appendingPathComponent("selected")
+    let movedFolder = swapRoot.appendingPathComponent("moved")
+    let redirectedFolder = swapRoot.appendingPathComponent("redirected")
+    try! FileManager.default.createDirectory(at:selectedFolder,withIntermediateDirectories:true)
+    try! FileManager.default.createDirectory(at:redirectedFolder,withIntermediateDirectories:true)
+    defer { try? FileManager.default.removeItem(at:swapRoot) }
+    let swapModel = Model()
+    swapModel.files = [
+        ConfigFile(url:URL(fileURLWithPath:"/tmp/first.cfg"),cleaned:"first",outputName:"first-clean.cfg"),
+        ConfigFile(url:URL(fileURLWithPath:"/tmp/second.cfg"),cleaned:"second",outputName:"second-clean.cfg")
+    ]
+    let swappedExport = try? swapModel.export(to:selectedFolder) { savedCount in
+        guard savedCount == 1 else { return }
+        try! FileManager.default.moveItem(at:selectedFolder,to:movedFolder)
+        try! FileManager.default.createSymbolicLink(at:selectedFolder,withDestinationURL:redirectedFolder)
+    }
+    assert(swappedExport == nil && swapModel.status == "Saved 1 files before an error")
+    assert(FileManager.default.fileExists(atPath:movedFolder.appendingPathComponent("first-clean.cfg").path))
+    assert(!FileManager.default.fileExists(atPath:movedFolder.appendingPathComponent("second-clean.cfg").path))
+    assert(!FileManager.default.fileExists(atPath:redirectedFolder.appendingPathComponent("second-clean.cfg").path))
+    let leafTarget = swapRoot.appendingPathComponent("leaf-target.cfg")
+    let leafFolder = swapRoot.appendingPathComponent("leaf")
+    try! Data("unchanged".utf8).write(to:leafTarget)
+    try! FileManager.default.createDirectory(at:leafFolder,withIntermediateDirectories:true)
+    try! FileManager.default.createSymbolicLink(at:leafFolder.appendingPathComponent("first-clean.cfg"),withDestinationURL:leafTarget)
+    let leafExport = try! swapModel.export(to:leafFolder)
+    assert(leafExport[0].lastPathComponent == "first-2-clean.cfg")
+    assert((try! String(contentsOf:leafTarget,encoding:.utf8)) == "unchanged")
     let longPreview = DiffInfo(String(repeating:"é",count:200_001),"")
     assert(longPreview.truncated && longPreview.original[0].count == 200_000)
     let manyLines = DiffInfo(String(repeating:"line\n",count:10_000),"")
