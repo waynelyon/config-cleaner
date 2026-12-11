@@ -8,13 +8,17 @@ Previously named Cisco Config Cleaner.
 
 ## Screenshots
 
-The screenshots use the synthetic configurations in `fixtures/`; no production configuration is shown.
+These views show the 27.0.4 development build. They use synthetic configurations from `fixtures/`, not production data.
 
-![Batch review with original and cleaned configurations](docs/screenshots/batch-review.png)
+**Batch review.** Compare the original and cleaned versions before export.
 
-![Cleaning options and empty file queue](docs/screenshots/cleaning-options.png)
+![Config Cleaner showing two synthetic files and a side-by-side redaction preview](docs/screenshots/batch-review.png)
 
-See [the ranked repository audit and fixes](AUDIT.md) for the November 23, 2026 review. Screenshots show source version 27.0.1; the release download may be an earlier build.
+**Cleaning options.** Choose which address families and identity fields to remove.
+
+![Config Cleaner showing the AI-safe preset, address controls, and an empty file queue](docs/screenshots/cleaning-options.png)
+
+See [the ranked repository audit and fixes](AUDIT.md) for the November 23, 2026 review.
 
 ## Download and install
 
@@ -118,7 +122,7 @@ Use the AI-safe preset to enable the existing redaction options, label-mode IP h
 
 ## Version 27.0.2 (build 9)
 
-Independent RFC1918 IPv4, other IPv4 (including public and non-RFC1918 special-use unicast), and IPv6 controls; protocol-special addresses and recognized masks remain unchanged. Selective replacement uses labels, even if logical mode is selected, to avoid collisions with retained addresses. All privacy choices persist. Known SNMPv3, PPP and explicit diagnostic username fields are now covered. Extra substitutions count as metadata changes. Residual-secret detection examines individual fields and lists cleaned line numbers per file before export; counts are heuristic and not a safety guarantee. Review complete files before sharing. The screenshots show an earlier UI. The latest downloadable release may lag source; verify the release version before using it.
+Independent RFC1918 IPv4, other IPv4 (including public and non-RFC1918 special-use unicast), and IPv6 controls; protocol-special addresses and recognized masks remain unchanged. Selective replacement uses labels, even if logical mode is selected, to avoid collisions with retained addresses. All privacy choices persist. Known SNMPv3, PPP and explicit diagnostic username fields are now covered. Extra substitutions count as metadata changes. Residual-secret detection examines individual fields and lists cleaned line numbers per file before export; counts are heuristic and not a safety guarantee. Review complete files before sharing. The latest downloadable release may lag source; verify the release version before using it.
 
 ## Version 27.0.4 (build 11)
 
